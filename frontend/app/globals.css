@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+.mermaid-container {
+  overflow-x: auto;
+  padding: 0.75rem 0;
+}
+
+.mermaid-container svg {
+  max-width: 100%;
+  height: auto;
+}
+

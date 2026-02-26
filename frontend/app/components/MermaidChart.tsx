@@ -1,3 +1,5 @@
+'use client'
+
 import { useEffect, useRef } from 'react'
 import mermaid from 'mermaid'
 
@@ -21,7 +23,6 @@ export default function MermaidChart({ chart }: MermaidChartProps) {
 
     const id = `mermaid-${++idCounter}`
 
-    // Extract just the mermaid block if wrapped in code fences
     const cleaned = chart
       .replace(/^```mermaid\s*/i, '')
       .replace(/^```\s*/i, '')
