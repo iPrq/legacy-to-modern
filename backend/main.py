@@ -1,4 +1,5 @@
 import os
+import asyncio
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File
 from typing import List
@@ -63,9 +64,8 @@ class ReconstructResponse(BaseModel):
 
 @app.post("/map-legacy-code", response_model=MappingResponse)
 async def map_code(files: List[UploadFile] = File(...)):
-    results = []
 
-    for file in files:
+    async def process_file(file: UploadFile) -> dict:
         content = await file.read()
         legacy_code = content.decode("utf-8")
 
@@ -76,58 +76,86 @@ async def map_code(files: List[UploadFile] = File(...)):
             "1. Inputs, 2. Logic/Rules, 3. Side Effects, 4. Output."
         )
 
+        # Step 2 prompt defined upfront — depends on step 1 response, so sequential within file
         chat = client.chats.create(model="gemini-3-flash-preview", config=CHAT_CONFIG)
-        manifest_res = chat.send_message(manifest_prompt)
+        manifest_res = await asyncio.to_thread(chat.send_message, manifest_prompt)
 
-        # Step 2: Generate the Mermaid Map based on that manifest
         map_prompt = (
             "Using that manifest, create a Mermaid.js flowchart. Use 'subgraph' to group "
             "related modules. Focus on how data flows from entry point to output.\n\n"
             "Return ONLY the raw Mermaid diagram syntax starting with 'graph' or 'flowchart'. "
             "No markdown code fences, no explanation, no extra text — just the diagram."
         )
-        mermaid_res = chat.send_message(map_prompt)
+        mermaid_res = await asyncio.to_thread(chat.send_message, map_prompt)
 
-        results.append({
+        return {
             "filename": file.filename,
             "logic_manifest": manifest_res.text,
             "mermaid_code": mermaid_res.text,
-        })
+        }
 
-    return {"results": results}
+    # All files processed in parallel
+    results = await asyncio.gather(*[process_file(f) for f in files])
+    return {"results": list(results)}
 
 
 @app.post("/reconstruct-code", response_model=ReconstructResponse)
 async def reconstruct_code(body: ReconstructRequest):
-    chat = client.chats.create(model="gemini-3-flash-preview", config=ARCHITECT_CONFIG)
 
-    # Step 1: Scaffold the FastAPI App
-    scaffold_prompt = (
-        f"Using this Logic Manifest:\n\n{body.manifest}\n\n"
-        f"And this Mermaid Map:\n\n{body.mermaid_code}\n\n"
-        "Create a complete FastAPI project structure. Generate Pydantic models "
-        "for all inputs and outputs identified."
+    # All three outputs only need the original manifest + mermaid — no inter-dependency.
+    # Run them in parallel with independent model calls.
+
+    async def gen_scaffold() -> str:
+        prompt = (
+            f"Using this Logic Manifest:\n\n{body.manifest}\n\n"
+            f"And this Mermaid Map:\n\n{body.mermaid_code}\n\n"
+            "Create a complete FastAPI project structure. Generate Pydantic models "
+            "for all inputs and outputs identified."
+        )
+        res = await asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3-flash-preview",
+            contents=prompt,
+            config=ARCHITECT_CONFIG,
+        )
+        return res.text
+
+    async def gen_logic() -> str:
+        prompt = (
+            f"Using this Logic Manifest:\n\n{body.manifest}\n\n"
+            f"And this Mermaid Map:\n\n{body.mermaid_code}\n\n"
+            "Rewrite each function identified in the manifest into modern FastAPI "
+            "endpoint logic. Ensure side effects like database writes are handled via "
+            "Dependency Injection placeholders."
+        )
+        res = await asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3-flash-preview",
+            contents=prompt,
+            config=ARCHITECT_CONFIG,
+        )
+        return res.text
+
+    async def gen_tests() -> str:
+        prompt = (
+            f"Using this Logic Manifest:\n\n{body.manifest}\n\n"
+            f"And this Mermaid Map:\n\n{body.mermaid_code}\n\n"
+            "Based on the original legacy rules, write 3 pytest cases that prove "
+            "this new implementation is identical in behavior to the old system."
+        )
+        res = await asyncio.to_thread(
+            client.models.generate_content,
+            model="gemini-3-flash-preview",
+            contents=prompt,
+            config=ARCHITECT_CONFIG,
+        )
+        return res.text
+
+    # All three fire simultaneously
+    scaffold, logic, tests = await asyncio.gather(
+        gen_scaffold(),
+        gen_logic(),
+        gen_tests(),
     )
-    scaffold_res = chat.send_message(scaffold_prompt)
 
-    # Step 2: Port the logic function-by-function
-    port_prompt = (
-        "Now rewrite each function identified in the manifest into modern FastAPI "
-        "endpoint logic. Ensure side effects like database writes are handled via "
-        "Dependency Injection placeholders."
-    )
-    port_res = chat.send_message(port_prompt)
-
-    # Step 3: Generate pytest validation cases
-    test_prompt = (
-        "Based on the original legacy rules, write 3 pytest cases that prove "
-        "this new implementation is identical in behavior to the old system."
-    )
-    test_res = chat.send_message(test_prompt)
-
-    return {
-        "scaffold": scaffold_res.text,
-        "logic": port_res.text,
-        "tests": test_res.text,
-    }
-
+    return {"scaffold": scaffold, "logic": logic, "tests": tests}
